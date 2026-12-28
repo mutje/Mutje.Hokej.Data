@@ -25,7 +25,8 @@ SEASONS = ROOT / "seasons"
 RESULT_RE = re.compile(r"^\d+:\d+(p|sn)?$")
 ROLLOVER_MONTH = 8
 SITE = "https://zapasy.ceskyhokej.cz"
-LEAGUE_NAME = "tipsport extraliga"
+LEAGUE_NAME = "Tipsport extraliga"
+AUTHORITY_NAME = "Asociace profesionálních klubů ledního hokeje"
 LEAGUE_CODE = "ELH"
 COLUMNS = ["Den", "Datum", "Začátek", "ZS", "Soutěž", "ČU", "Domácí", "Hosté", "Stav"]
 
@@ -67,13 +68,47 @@ def fetch(path: str, params: dict) -> bytes:
     ).stdout
 
 
-def find_league(page: str) -> str | None:
-    """Value of the "Tipsport extraliga" option; the id differs between seasons."""
-    for attrs, label in re.findall(r"<option\b([^>]*)>([^<]*)", page):
-        value = re.search(r"""value=["']?(league_\d+)""", attrs)
-        if value and " ".join(unescape(label).split()).lower() == LEAGUE_NAME:
-            return value.group(1)
-    return None
+def option_values(page: str, label: str) -> list[str]:
+    """Possible filter values behind a visible label, whatever markup is used.
+
+    Covers <option>, <input> + <label>, data-* attributes, links carrying the
+    filter in their URL and JSON inside scripts. Callers verify each candidate.
+    """
+    found: list[str] = []
+    tags = re.compile(r"<[a-zA-Z][^>]*>")
+    attr = re.compile(r"""\b(value|data-[\w-]+|for|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
+    text = unescape(page)
+    name = r"\s+".join(map(re.escape, label.split()))
+
+    for m in re.finditer(name, text, re.I):
+        # The label must be the whole text, not a part of a longer name
+        if not re.match(r"\s*[<\"']", text[m.end():]) or not re.search(r"[>\"']\s*$", text[:m.start()]):
+            continue
+        # The nearest tags before the label, closest first
+        for tag in reversed(tags.findall(text[max(0, m.start() - 600):m.start()])[-3:]):
+            for key, *vals in attr.findall(tag):
+                val = "".join(vals)
+                if key == "for":
+                    target = re.search(rf"""<input[^>]*\bid=["']{re.escape(val)}["'][^>]*>""", text)
+                    val = "".join(re.findall(r"""\bvalue=["']([^"']*)""", target.group(0))) if target else ""
+                elif key == "href":
+                    val = "".join(re.findall(r"filter(?:\[|%5B)league(?:\]|%5D)=([\w-]+)", val)[:1])
+                found.append(val)
+        # JSON: {"league_1": "Label"} or {"value": "league_1", "label": "Label"}
+        before = text[max(0, m.start() - 120):m.start()]
+        found += re.findall(r"""["']([\w-]+)["']\s*:\s*["']$""", before)
+        found += re.findall(r"""["'](?:id|value|key)["']\s*:\s*["']?([\w-]+)["']?\s*,[^{}]*$""", before)
+
+    ok = [v for v in dict.fromkeys(found) if re.fullmatch(r"[\w-]*\d[\w-]*", v)]
+    return sorted(ok, key=lambda v: not v.startswith("league_"))[:5]
+
+
+def show_markup(page: str, label: str) -> None:
+    """Print the HTML around a label so that a failed lookup can be fixed from the log."""
+    spots = [m.start() for m in re.finditer(re.escape(label), unescape(page), re.I)]
+    print(f"Page: {len(page)} chars, {label!r} found {len(spots)}x")
+    for pos in spots[:3]:
+        print("  ...", repr(unescape(page)[max(0, pos - 300):pos + 80]))
 
 
 def normalize(raw: bytes) -> bytes:
@@ -96,19 +131,31 @@ def normalize(raw: bytes) -> bytes:
 
 def download(year: int) -> bytes:
     base = {"filter[season]": year, "filter[timeShortcut]": "this-season"}
-    league = find_league(fetch("/seznam-zapasu", base).decode("utf-8", "replace"))
-    print(f"League id for {season_name(year)}: {league}")
+    page = fetch("/seznam-zapasu", base).decode("utf-8", "replace")
 
-    export = "/admin/schedule/dashboard/export"
-    common = base | {"filter[teamType]": "all", "filter[direction]": "ASC"}
-    if league:
-        fresh = normalize(fetch(export, common | {"filter[league]": league}))
+    # By competition first, then by the association that runs it (a small export
+    # from which normalize() keeps only ELH). Exporting everything gets a 503.
+    attempts = [("filter[league]", v) for v in option_values(page, LEAGUE_NAME)]
+    attempts += [("filter[managingAuthorities]", v) for v in option_values(page, AUTHORITY_NAME)
+                 if not v.startswith("league_")]
+    print(f"Filters to try for {season_name(year)}: {attempts}")
+
+    fresh = b""
+    for key, value in attempts:
+        params = base | {"filter[teamType]": "all", "filter[direction]": "ASC", key: value}
+        try:
+            raw = fetch("/admin/schedule/dashboard/export", params)
+        except subprocess.CalledProcessError as e:
+            print(f"  {key}={value}: curl failed ({e.returncode})")
+            continue
+        fresh = normalize(raw)
+        print(f"  {key}={value}: {len(rows(raw))} games, {LEAGUE_CODE}: {len(rows(fresh))}")
         if rows(fresh):
             return fresh
-    print("Falling back to the export of all competitions")
-    raw = fetch(export, common | {"filter[league]": "all"})
-    fresh = normalize(raw)
-    print(f"All competitions: {len(rows(raw))} games, {LEAGUE_CODE}: {len(rows(fresh))}")
+
+    show_markup(page, LEAGUE_NAME)
+    show_markup(page, AUTHORITY_NAME)
+    print("Any league ids on the page:", sorted(set(re.findall(r"league_\d+", page)))[:80])
     return fresh
 
 
