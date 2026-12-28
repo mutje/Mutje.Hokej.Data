@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
+from html import unescape
 from pathlib import Path
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -23,6 +24,10 @@ ROOT = Path(__file__).resolve().parent.parent
 SEASONS = ROOT / "seasons"
 RESULT_RE = re.compile(r"^\d+:\d+(p|sn)?$")
 ROLLOVER_MONTH = 8
+SITE = "https://zapasy.ceskyhokej.cz"
+LEAGUE_NAME = "tipsport extraliga"
+LEAGUE_CODE = "ELH"
+COLUMNS = ["Den", "Datum", "Začátek", "ZS", "Soutěž", "ČU", "Domácí", "Hosté", "Stav"]
 
 
 def season_start_year(today: date) -> int:
@@ -55,26 +60,56 @@ def game_in_progress(raw: bytes, now: datetime) -> bool:
     )
 
 
-def download(year: int) -> bytes:
-    query = urlencode({
-        "filter[season]": year,
-        "filter[managingAuthorities]": "all",
-        "filter[region]": "all",
-        "filter[team]": "all",
-        "filter[timeShortcut]": "this-season",
-        "filter[league]": "league_101",
-        "filter[number]": "",
-        "filter[stadium]": "all",
-        "filter[state]": "",
-        "filter[teamType]": "all",
-        "filter[sort]": "",
-        "filter[direction]": "ASC",
-    })
-    url = f"https://zapasy.ceskyhokej.cz/admin/schedule/dashboard/export?{query}"
+def fetch(path: str, params: dict) -> bytes:
     return subprocess.run(
-        ["curl", "-fsS", "--max-time", "60", "--retry", "2", url],
+        ["curl", "-fsSL", "--max-time", "120", "--retry", "2", f"{SITE}{path}?{urlencode(params)}"],
         check=True, stdout=subprocess.PIPE,
     ).stdout
+
+
+def find_league(page: str) -> str | None:
+    """Value of the "Tipsport extraliga" option; the id differs between seasons."""
+    for attrs, label in re.findall(r"<option\b([^>]*)>([^<]*)", page):
+        value = re.search(r"""value=["']?(league_\d+)""", attrs)
+        if value and " ".join(unescape(label).split()).lower() == LEAGUE_NAME:
+            return value.group(1)
+    return None
+
+
+def normalize(raw: bytes) -> bytes:
+    """Keep only ELH games and only the columns the frontend expects, in its order."""
+    lines = raw.decode("windows-1250").splitlines(keepends=True)
+    header = lines[0].strip().split(";") if lines else []
+    if any(c not in header for c in COLUMNS):
+        return raw  # not our CSV, problem() will report it
+    pick = [header.index(c) for c in COLUMNS]
+    league = header.index("Soutěž")
+    out = []
+    for n, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        cols = body.split(";")
+        if len(cols) < len(header) or (n and cols[league].strip() != LEAGUE_CODE):
+            continue
+        out.append(";".join(cols[k] for k in pick) + line[len(body):])
+    return "".join(out).encode("windows-1250")
+
+
+def download(year: int) -> bytes:
+    base = {"filter[season]": year, "filter[timeShortcut]": "this-season"}
+    league = find_league(fetch("/seznam-zapasu", base).decode("utf-8", "replace"))
+    print(f"League id for {season_name(year)}: {league}")
+
+    export = "/admin/schedule/dashboard/export"
+    common = base | {"filter[teamType]": "all", "filter[direction]": "ASC"}
+    if league:
+        fresh = normalize(fetch(export, common | {"filter[league]": league}))
+        if rows(fresh):
+            return fresh
+    print("Falling back to the export of all competitions")
+    raw = fetch(export, common | {"filter[league]": "all"})
+    fresh = normalize(raw)
+    print(f"All competitions: {len(rows(raw))} games, {LEAGUE_CODE}: {len(rows(fresh))}")
+    return fresh
 
 
 def problem(raw: bytes, year: int) -> str | None:
@@ -111,13 +146,13 @@ def main() -> int:
         print("No game in progress, nothing to do")
         return 0
 
-    fresh = args.file.read_bytes() if args.file else download(year)
+    fresh = normalize(args.file.read_bytes()) if args.file else download(year)
     reason = problem(fresh, year)
     if reason:
         print(f"::warning::{target.name} not updated: {reason}")
-        # Before the first schedule is published this is expected;
-        # afterwards it means the source broke, so make the run fail.
-        return 0 if old is None and "no games" in reason else 1
+        # In August the schedule may not be published yet. Any later it means
+        # something broke, so make the run fail visibly.
+        return 0 if old is None and "no games" in reason and now.month == ROLLOVER_MONTH else 1
     if fresh == old:
         print("CSV unchanged")
         return 0
