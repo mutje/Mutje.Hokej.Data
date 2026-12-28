@@ -8,9 +8,6 @@ on:
     - cron: '23 5 * * *'
   workflow_dispatch: # allow manual trigger from GitHub UI (always downloads)
 
-concurrency:
-  group: update-csv
-
 jobs:
   update:
     runs-on: ubuntu-latest
